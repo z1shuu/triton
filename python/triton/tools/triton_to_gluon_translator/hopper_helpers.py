@@ -49,7 +49,7 @@ def _get_default_input_precision(
     if input_precision is not None:
         return input_precision
 
-    allow_tf32 = allow_tf32 or True
+    allow_tf32 = True if allow_tf32 is None else allow_tf32
     return "tf32" if allow_tf32 else "ieee"
 
 
@@ -210,6 +210,32 @@ def tl_dot_mmav3(
 
 
 @gluon.jit
+def tl_dot_fma(
+    a: ttgl.tensor,
+    b: ttgl.tensor,
+    acc: ttgl.tensor | None,
+    out_dtype: ttgl.dtype,
+):
+    c_shape: ttgl.constexpr = a.shape[:-1] + [b.shape[-1]]
+    ttgl.static_assert(len(c_shape) == 2, "FMA dot fallback currently supports only 2D tensors")
+    fma_layout: ttgl.constexpr = default_blocked_layout(c_shape, ttgl.num_warps())
+    a_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=fma_layout, operand_index=0, k_width=0)
+    b_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=fma_layout, operand_index=1, k_width=0)
+    a = ttgl.convert_layout(a, a_layout)
+    b = ttgl.convert_layout(b, b_layout)
+    if acc is not None:
+        ttgl.static_assert(acc.shape == c_shape, "accumulator shape is incompatible")
+        ttgl.static_assert(acc.type.element_ty == out_dtype, "accumulator dtype is incompatible")
+        result_layout: ttgl.constexpr = acc.type.layout
+        acc = ttgl.convert_layout(acc, fma_layout)
+    else:
+        result_layout: ttgl.constexpr = fma_layout
+        acc = ttgl.full(c_shape, 0.0, out_dtype, layout=fma_layout)
+    result = ttgl.dot_fma(a, b, acc)
+    return ttgl.convert_layout(result, result_layout)
+
+
+@gluon.jit
 def tl_dot(
     a: ttgl.tensor,
     b: ttgl.tensor,
@@ -232,8 +258,11 @@ def tl_dot(
 
     if tl_dot_mmav3_supported(a.type, b.type, num_warps, input_prec, max_num_imprecise, out_dtype):
         return tl_dot_mmav3(a, b, acc, input_prec, max_num_imprecise, out_dtype)
+    elif (len(a.type.shape) == 2 and len(b.type.shape) == 2 and a.type.element_ty.is_fp32()
+          and b.type.element_ty.is_fp32() and input_prec == "ieee"):
+        return tl_dot_fma(a, b, acc, out_dtype)
     else:
-        return tl_dot_mma_sync(a, b, acc, input_precision, out_dtype)
+        return tl_dot_mma_sync(a, b, acc, input_prec, out_dtype)
 
 
 # ---- NVIDIA Hopper dot-scaled ----
